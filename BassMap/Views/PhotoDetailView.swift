@@ -5,6 +5,7 @@ struct PhotoDetailView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
+    @State private var imageFinished = false
 
     private var dateText: String {
         guard let date = photo.creationDate else { return "촬영 날짜 없음" }
@@ -23,7 +24,12 @@ struct PhotoDetailView: View {
                         } else {
                             ZStack {
                                 Rectangle().fill(.quaternary)
-                                ProgressView()
+                                if imageFinished {
+                                    VStack(spacing: 8) {
+                                        Image(systemName: "photo.badge.exclamationmark")
+                                        Text("사진을 불러올 수 없습니다.").font(.caption)
+                                    }.foregroundStyle(.secondary)
+                                } else { ProgressView() }
                             }
                             .frame(height: 280)
                         }
@@ -56,11 +62,13 @@ struct PhotoDetailView: View {
                 }
             }
             .task(id: photo.id) {
+                imageFinished = false
                 image = await PhotoImageLoader.shared.image(
                     for: photo.asset,
                     targetSize: CGSize(width: 1600, height: 1600),
                     contentMode: .aspectFit
                 )
+                imageFinished = true
             }
         }
     }
