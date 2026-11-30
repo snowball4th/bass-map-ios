@@ -23,9 +23,14 @@ final class BassOutingStore: ObservableObject {
         catch { storageError = "저장된 조행을 읽을 수 없습니다. 원본은 유지됩니다." }
     }
 
-    func add(_ outing: BassOuting) -> Bool {
+    func save(_ outing: BassOuting) -> Bool {
+        persist(([outing] + outings.filter { $0.id != outing.id }).sorted { $0.date > $1.date })
+    }
+
+    func remove(_ id: UUID) -> Bool { persist(outings.filter { $0.id != id }) }
+
+    private func persist(_ next: [BassOuting]) -> Bool {
         guard storageError == nil else { return false }
-        let next = ([outing] + outings).sorted { $0.date > $1.date }
         do {
             let data = try JSONEncoder().encode(next)
             UserDefaults.standard.set(data, forKey: key)
@@ -39,7 +44,7 @@ struct BassJournalView: View {
     @ObservedObject var library: PhotoLibraryService
     @ObservedObject var store: BassOutingStore
     @State private var segment = 0
-    @State private var adding = false
+    @State private var editor: BassEditorRoute?
     @State private var selected: FishingPhoto?
     @State private var search = ""
 
@@ -85,6 +90,7 @@ struct BassJournalView: View {
                     Section("출조 · \(outings.count)회") {
                         if outings.isEmpty { Text("조과가 없는 날도 출조를 기록하세요.").foregroundStyle(.secondary) }
                         ForEach(outings) { outing in
+                            Button { editor = BassEditorRoute(outing: outing) } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(outing.water).font(.headline)
                                 Text(outing.date.formatted(date: .abbreviated, time: .omitted))
@@ -94,7 +100,8 @@ struct BassJournalView: View {
                                     Text(outing.catchCount.map { "\($0)마리" } ?? "조과 미확인")
                                 }.font(.subheadline)
                                 if !outing.note.isEmpty { Text(outing.note).font(.subheadline) }
-                            }.padding(.vertical, 4)
+                            }.padding(.vertical, 4).foregroundStyle(.primary)
+                            }.buttonStyle(.plain)
                         }
                     }
                 }
@@ -105,19 +112,25 @@ struct BassJournalView: View {
             .onChange(of: segment) { _, _ in search = "" }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { adding = true } label: {
+                    Button { editor = BassEditorRoute(outing: nil) } label: {
                         Image(systemName: "plus").frame(minWidth: 44, minHeight: 44)
                     }.accessibilityLabel("출조 기록 추가")
                 }
             }
             .sheet(item: $selected) { PhotoDetailView(photo: $0).presentationDetents([.medium, .large]) }
-            .sheet(isPresented: $adding) { BassOutingEditor(store: store) { segment = 1 } }
+            .sheet(item: $editor) { route in BassOutingEditor(store: store, existing: route.outing) { segment = 1 } }
         }
     }
 }
 
+private struct BassEditorRoute: Identifiable {
+    let id = UUID()
+    let outing: BassOuting?
+}
+
 struct BassOutingEditor: View {
     @ObservedObject var store: BassOutingStore
+    let existing: BassOuting?
     var onSaved: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var water = ""
@@ -127,6 +140,19 @@ struct BassOutingEditor: View {
     @State private var count = 0
     @State private var note = ""
     @State private var failed = false
+    @State private var confirmingDelete = false
+
+    init(store: BassOutingStore, existing: BassOuting?, onSaved: @escaping () -> Void) {
+        self.store = store
+        self.existing = existing
+        self.onSaved = onSaved
+        _water = State(initialValue: existing?.water ?? "")
+        _date = State(initialValue: existing?.date ?? Date())
+        _minutes = State(initialValue: existing?.minutes ?? 60)
+        _known = State(initialValue: existing == nil || existing?.catchCount != nil)
+        _count = State(initialValue: existing?.catchCount ?? 0)
+        _note = State(initialValue: existing?.note ?? "")
+    }
 
     var body: some View {
         NavigationStack {
@@ -142,19 +168,27 @@ struct BassOutingEditor: View {
                     Text("0마리와 미확인은 서로 다르게 저장됩니다.").font(.caption)
                 }
                 Section("메모") { TextField("채비, 조건, 경험", text: $note, axis: .vertical).lineLimit(3...8) }
+                if existing != nil { Section { Button("이 출조 삭제", role: .destructive) { confirmingDelete = true } } }
             }
-            .navigationTitle("출조 추가")
+            .navigationTitle(existing == nil ? "출조 추가" : "출조 수정")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("저장") {
-                        let outing = BassOuting(date: date, water: water.trimmingCharacters(in: .whitespacesAndNewlines), minutes: minutes, catchCount: known ? count : nil, note: note)
-                        if store.add(outing) { onSaved(); dismiss() } else { failed = true }
+                        let outing = BassOuting(id: existing?.id ?? UUID(), date: date, water: water.trimmingCharacters(in: .whitespacesAndNewlines), minutes: minutes, catchCount: known ? count : nil, note: note)
+                        if store.save(outing) { onSaved(); dismiss() } else { failed = true }
                     }.disabled(water.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .alert("저장하지 못했습니다", isPresented: $failed) { Button("확인", role: .cancel) {} }
+            .alert("변경 내용을 저장하지 못했습니다", isPresented: $failed) { Button("확인", role: .cancel) {} }
+            .confirmationDialog("이 출조를 삭제할까요?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+                Button("삭제", role: .destructive) {
+                    guard let existing else { return }
+                    if store.remove(existing.id) { onSaved(); dismiss() } else { failed = true }
+                }
+                Button("취소", role: .cancel) {}
+            }
         }
     }
 }
