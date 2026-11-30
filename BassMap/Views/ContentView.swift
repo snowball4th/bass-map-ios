@@ -3,6 +3,8 @@ import MapKit
 
 struct ContentView: View {
     @StateObject private var library = PhotoLibraryService()
+    @StateObject private var store = BassOutingStore()
+    @State private var selectedCluster: PhotoCluster?
 
     @State private var cameraPosition: MapCameraPosition = .automatic
     @State private var selectedPhoto: FishingPhoto?
@@ -43,12 +45,23 @@ struct ContentView: View {
     // Screen-relative grouping keeps marker density predictable as the map changes.
     // This is spatial clustering, not a verified reservoir boundary classification.
     private var clusters: [PhotoCluster] {
-        let photos = library.photos
+        // Cull off-screen assets before creating annotations. Keep a small edge margin.
+        let photos = library.photos.filter { photo in
+            guard let region = visibleRegion else { return true }
+            let lat = abs(photo.coordinate.latitude - region.center.latitude)
+            let rawLon = abs(photo.coordinate.longitude - region.center.longitude)
+            let lon = min(rawLon, 360 - rawLon)
+            return lat <= abs(region.span.latitudeDelta) * 0.65 &&
+                   lon <= abs(region.span.longitudeDelta) * 0.65
+        }
         guard !photos.isEmpty else { return [] }
         guard detailLevel != .point else {
-            return photos.map {
-                PhotoCluster(id: $0.id, coordinate: $0.coordinate, photos: [$0])
+            let grouped = Dictionary(grouping: photos) { photo in
+                String(format: "%.5f:%.5f", photo.coordinate.latitude, photo.coordinate.longitude)
             }
+            return grouped.map { key, members in
+                PhotoCluster(id: key, coordinate: members[0].coordinate, photos: members)
+            }.sorted { $0.id < $1.id }
         }
 
         let region = visibleRegion ?? MKCoordinateRegion(
@@ -84,6 +97,17 @@ struct ContentView: View {
     }
 
     var body: some View {
+        TabView {
+            mapScreen.tabItem { Label("지도", systemImage: "map") }
+            BassJournalView(library: library, store: store).tabItem { Label("조행", systemImage: "book.closed") }
+            BassAnalysisView(library: library, store: store).tabItem { Label("분석", systemImage: "chart.bar.xaxis") }
+            BassSettingsView(library: library, satelliteMode: $satelliteMode).tabItem { Label("설정", systemImage: "gearshape") }
+        }
+        .tint(Color(red: 0.29, green: 0.43, blue: 0.28))
+        .task { await library.loadBassAlbum(); fitAll() }
+    }
+
+    private var mapScreen: some View {
         ZStack {
             map
 
@@ -97,12 +121,31 @@ struct ContentView: View {
             }
             .padding()
         }
-        .task {
-            await library.loadBassAlbum()
-        }
         .sheet(item: $selectedPhoto) { photo in
             PhotoDetailView(photo: photo)
                 .presentationDetents([.medium, .large])
+        }
+        .sheet(item: $selectedCluster) { cluster in
+            BassClusterSheet(photos: cluster.photos)
+                .presentationDetents([.medium, .large])
+        }
+    }
+
+    private func fitAll() {
+        visibleRegion = nil
+        let photos = library.photos
+        guard let first = photos.first else {
+            cameraPosition = .region(MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 36.3, longitude: 127.8), span: MKCoordinateSpan(latitudeDelta: 5, longitudeDelta: 5)))
+            return
+        }
+        let bounds = photos.reduce(MKMapRect.null) { rect, photo in
+            let p = MKMapPoint(photo.coordinate)
+            return rect.union(MKMapRect(x: p.x, y: p.y, width: 1, height: 1))
+        }
+        if bounds.width < 1000 && bounds.height < 1000 {
+            cameraPosition = .region(MKCoordinateRegion(center: first.coordinate, latitudinalMeters: 700, longitudinalMeters: 700))
+        } else {
+            cameraPosition = .rect(bounds.insetBy(dx: -max(bounds.width * 0.15, 1000), dy: -max(bounds.height * 0.15, 1000)))
         }
     }
 
@@ -120,7 +163,8 @@ struct ContentView: View {
                         .buttonStyle(.plain)
                     } else {
                         Button {
-                            zoomToCluster(cluster)
+                            if detailLevel == .point { selectedCluster = cluster }
+                            else { zoomToCluster(cluster) }
                         } label: {
                             Text("\(cluster.photos.count)")
                                 .font(.subheadline.bold())
@@ -131,7 +175,7 @@ struct ContentView: View {
                                 .overlay(Circle().strokeBorder(.green, lineWidth: 2))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("사진 \(cluster.photos.count)장, 확대하기")
+                        .accessibilityLabel("사진 \(cluster.photos.count)장, \(detailLevel == .point ? "목록 보기" : "확대하기")")
                     }
                 }
             }
@@ -149,9 +193,16 @@ struct ContentView: View {
             visibleRegion = context.region
             let latitudeRadians = context.region.center.latitude * .pi / 180
             let width = abs(context.region.span.longitudeDelta) * 111.32 * max(0.1, abs(cos(latitudeRadians)))
-            detailLevel = MapDetailLevel.forVisibleWidth(width)
+            // Small hysteresis band reduces flicker near the semantic boundaries.
+            let candidate = MapDetailLevel.forVisibleWidth(width)
+            let thresholds: [Double] = [50, 5, 0.5]
+            if candidate.rawValue > detailLevel.rawValue {
+                if width < thresholds[detailLevel.rawValue - 1] * 0.92 { detailLevel = candidate }
+            } else if candidate.rawValue < detailLevel.rawValue {
+                if width > thresholds[detailLevel.rawValue - 2] * 1.08 { detailLevel = candidate }
+            }
         }
-        .ignoresSafeArea()
+        .ignoresSafeArea(edges: .top)
     }
 
     private func zoomToCluster(_ cluster: PhotoCluster) {
@@ -159,10 +210,11 @@ struct ContentView: View {
         let currentSpan = visibleRegion?.span ?? MKCoordinateSpan(
             latitudeDelta: 1, longitudeDelta: 1
         )
-        let nextSpan = MKCoordinateSpan(
-            latitudeDelta: max(0.0005, currentSpan.latitudeDelta / 4),
-            longitudeDelta: max(0.0005, currentSpan.longitudeDelta / 4)
-        )
+        let targetKm: Double = detailLevel == .country ? 20 : detailLevel == .reservoir ? 2 : 0.25
+        let currentWidth = abs(currentSpan.longitudeDelta) * 111.32 * max(0.1, abs(cos(cluster.coordinate.latitude * .pi / 180)))
+        let ratio = min(0.85, targetKm / max(currentWidth, 0.001))
+        let nextSpan = MKCoordinateSpan(latitudeDelta: max(0.0005, currentSpan.latitudeDelta * ratio),
+                                        longitudeDelta: max(0.0005, currentSpan.longitudeDelta * ratio))
         cameraPosition = .region(MKCoordinateRegion(
             center: cluster.coordinate,
             span: nextSpan
@@ -174,31 +226,34 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Bass Map")
                     .font(.headline)
-                Text("\(library.photos.count)개의 GPS 사진 · L\(detailLevel.rawValue) \(detailLevel.title)")
+                Text("GPS 사진 \(library.photos.count)장 · \(detailLevel.title)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Spacer()
+            Button { fitAll() } label: {
+                Image(systemName: "scope").frame(width: 44, height: 44)
+            }.accessibilityLabel("전체 기록 보기")
 
             Button {
                 satelliteMode.toggle()
             } label: {
                 Image(systemName: satelliteMode ? "map" : "globe.asia.australia.fill")
                     .font(.headline)
-                    .frame(width: 36, height: 36)
-            }
+                    .frame(width: 44, height: 44)
+            }.accessibilityLabel(satelliteMode ? "일반지도 전환" : "위성지도 전환")
 
             Button {
                 Task {
                     await library.loadBassAlbum()
-                    cameraPosition = .automatic
+                    fitAll()
                 }
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.headline)
-                    .frame(width: 36, height: 36)
-            }
+                    .frame(width: 44, height: 44)
+            }.accessibilityLabel("사진 새로고침")
         }
         .padding(12)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -212,7 +267,7 @@ struct ContentView: View {
         case .permissionDenied:
             messageCard(icon: "lock.fill", title: "사진 접근 권한이 필요해", message: "설정에서 BassMap의 사진 접근을 허용해줘.")
         case .albumNotFound:
-            messageCard(icon: "rectangle.stack.badge.plus", title: "Bass 앨범을 찾지 못했어", message: "아이폰 사진 앱에 Bass라는 앨범을 만들고 낚시 사진을 넣어줘.")
+            messageCard(icon: "rectangle.stack.badge.plus", title: "Bass 앨범을 찾지 못했어", message: "앨범 이름과 사진 접근 범위를 확인해줘.")
         case .emptyAlbum:
             messageCard(icon: "photo", title: "Bass 앨범이 비어 있어", message: "위치정보가 포함된 사진을 Bass 앨범에 넣어줘.")
         case .ready:
@@ -238,5 +293,27 @@ struct ContentView: View {
         .padding(20)
         .frame(maxWidth: 330)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+    }
+}
+
+private struct BassClusterSheet: View {
+    let photos: [FishingPhoto]
+    @State private var selected: FishingPhoto?
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            List(photos) { photo in
+                Button { selected = photo } label: {
+                    HStack {
+                        PhotoPinView(asset: photo.asset)
+                        Text(photo.creationDate?.formatted(date: .abbreviated, time: .shortened) ?? "날짜 미확인")
+                            .foregroundStyle(.primary)
+                    }.frame(minHeight: 44)
+                }.buttonStyle(.plain)
+            }
+            .navigationTitle("같은 위치의 사진")
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("닫기") { dismiss() } } }
+            .sheet(item: $selected) { PhotoDetailView(photo: $0) }
+        }
     }
 }
