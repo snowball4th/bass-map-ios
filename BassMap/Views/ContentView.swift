@@ -172,7 +172,7 @@ struct ContentView: View {
                                 .frame(minWidth: 38, minHeight: 38)
                                 .padding(4)
                                 .background(.regularMaterial, in: Circle())
-                                .overlay(Circle().strokeBorder(.green, lineWidth: 2))
+                                .overlay(Circle().strokeBorder(Color(red: 0.55, green: 0.67, blue: 0.44), lineWidth: 2))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("사진 \(cluster.photos.count)장, \(detailLevel == .point ? "목록 보기" : "확대하기")")
@@ -224,9 +224,12 @@ struct ContentView: View {
     private var header: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Bass Map")
+                Text("BassMap")
                     .font(.headline)
                 Text("GPS 사진 \(library.photos.count)장 · \(detailLevel.title)")
+                    if detailLevel == .reservoir || detailLevel == .shoreline {
+                        Text("공간 격자 추정").font(.caption2).foregroundStyle(.secondary)
+                    }
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -311,7 +314,7 @@ private struct BassClusterSheet: View {
                     }.frame(minHeight: 44)
                 }.buttonStyle(.plain)
             }
-            .navigationTitle("같은 위치의 사진")
+            .navigationTitle("인접 위치 사진")
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("닫기") { dismiss() } } }
             .sheet(item: $selected) { PhotoDetailView(photo: $0) }
         }
