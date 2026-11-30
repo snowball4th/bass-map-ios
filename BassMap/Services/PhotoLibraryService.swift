@@ -1,5 +1,7 @@
 import Foundation
 import Photos
+import Combine
+import CoreLocation
 
 @MainActor
 final class PhotoLibraryService: ObservableObject {
@@ -19,6 +21,7 @@ final class PhotoLibraryService: ObservableObject {
     private let albumName = "Bass"
 
     func loadBassAlbum() async {
+        guard state != .loading else { return }
         state = .loading
 
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
@@ -43,7 +46,8 @@ final class PhotoLibraryService: ObservableObject {
 
         var loaded: [FishingPhoto] = []
         result.enumerateObjects { asset, _, _ in
-            guard asset.location != nil else { return }
+            guard let coordinate = asset.location?.coordinate,
+                  CLLocationCoordinate2DIsValid(coordinate) else { return }
             loaded.append(FishingPhoto(asset: asset))
         }
 
